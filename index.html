@@ -717,6 +717,38 @@ html.dark-mode .vol-tabs{ background:rgba(255,255,255,0.06); }
 .resume-cta-txt span{ color:rgba(255,255,255,0.85); font-size:12px; margin-top:1px; }
 .resume-cta-arrow{ color:#fff; font-size:18px; }
 
+
+/* ---------- ôn lặp ngắt quãng (SRS) ---------- */
+.resume-cta.srs-cta{
+  background:linear-gradient(135deg, var(--jade-dark), var(--jade));
+  box-shadow:0 6px 18px rgba(92,142,114,0.28);
+}
+.resume-cta.srs-cta.idle{ background:linear-gradient(135deg, var(--accent-dark), var(--accent)); box-shadow:0 6px 18px rgba(217,118,157,0.22); }
+.srs-card{
+  background:rgba(255,255,255,0.5); border:1px solid var(--line);
+  border-radius:14px; padding:12px 14px; margin-top:10px; box-shadow:var(--shadow);
+}
+html.dark-mode .srs-card{ background:rgba(255,255,255,0.055); }
+.srs-card-head{ display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:8px; }
+.srs-card-head b{ font-family:'Noto Serif',serif; font-size:13.5px; color:var(--text); }
+.srs-card-head span{ font-size:11.5px; color:var(--text-muted); text-align:right; }
+.srs-row{ display:flex; align-items:center; gap:8px; margin:5px 0; font-size:12px; color:var(--text-muted); }
+.srs-row .srs-lbl{ width:112px; flex-shrink:0; }
+.srs-row .srs-track{ flex:1; height:8px; border-radius:99px; background:var(--accent-soft); overflow:hidden; }
+.srs-row .srs-track i{ display:block; height:100%; border-radius:99px; background:var(--accent-dark); }
+.srs-row.mastered .srs-track i{ background:var(--jade-dark); }
+.srs-row .srs-num{ width:34px; text-align:right; color:var(--text); font-weight:600; }
+.srs-actions{ display:flex; gap:8px; margin-top:8px; }
+.srs-actions .sheet-link-btn{ margin-top:0; padding:8px 4px; }
+.srs-note{
+  background:var(--jade-soft); color:var(--text); border-radius:12px;
+  padding:11px 14px; font-size:13px; line-height:1.5; margin:12px 0 10px; text-align:center;
+}
+.bk-warn{
+  background:var(--accent-soft); color:var(--text); border-radius:12px;
+  padding:10px 12px; font-size:12.5px; line-height:1.5; margin:0 0 12px;
+}
+.bk-btn{ width:100%; margin-top:10px; min-height:46px; }
 </style>
 </head>
 <body>
@@ -810,7 +842,7 @@ const Store = (() => {
     }
     mem[key] = val;
   }
-  return { get, set };
+  return { get, set, isPersistent: () => ok };
 })();
 
 const STARS_KEY = 'hsk_stars_v1';
@@ -824,6 +856,13 @@ const DAILY_KEY = 'hsk_daily_v1';
 const STREAK_KEY = 'hsk_streak_v1';
 const DARK_MODE_KEY = 'hsk_dark_mode_v1';
 const HISTORY_KEY = 'hsk_quiz_history_v1';
+const SRS_KEY = 'hsk_srs_v1';
+
+/* Ôn lặp ngắt quãng (Leitner 5 hộp) — chỉnh các hằng số này để đổi nhịp ôn. */
+const SRS_INTERVALS = [1, 2, 4, 8, 16]; // số ngày cho hộp 1..5
+const SRS_MAX_BOX = 5;
+const SRS_SESSION_MAX = 20;             // tối đa số từ mỗi phiên "Ôn hôm nay"
+const SRS_MIGRATE_SPREAD_DAYS = 7;      // rải từ cũ (đã nhớ) trong 1..7 ngày tới
 
 function isDarkMode() { return Store.get(DARK_MODE_KEY, false) === true; }
 function applyDarkMode() {
@@ -979,6 +1018,7 @@ function markKnown(id) {
   if (s.has(id)) return;
   s.add(id);
   Store.set(KNOWN_KEY, Array.from(s));
+  srsOnKnown(id); // đưa vào lịch ôn lặp (nếu chưa có)
 }
 function unmarkKnown(id) {
   const s = getKnownSet();
@@ -1112,6 +1152,375 @@ function shuffle(arr) {
     [a[i], a[j]] = [a[j], a[i]];
   }
   return a;
+}
+
+/* ===================== ÔN LẶP NGẮT QUÃNG (SRS) ===================== */
+/* Dữ liệu: { [wordId]: { box:1..5, due:'YYYY-MM-DD', last, reps, lapses } }
+   Mọi ngày đều lấy từ todayStr() (đã chống chỉnh giờ máy), không dùng Date() thô. */
+function addDaysStr(dateStr, n) {
+  const p = String(dateStr).split('-').map(Number);
+  const d = new Date(p[0], (p[1] || 1) - 1, (p[2] || 1) + n, 12, 0, 0);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function tomorrowStr() { return addDaysStr(todayStr(), 1); }
+
+let _srsWordIdx = null;
+function srsWordIndex() {
+  if (!_srsWordIdx) {
+    _srsWordIdx = {};
+    for (let lv = 1; lv <= 6; lv++) levelWords(lv).forEach(w => { _srsWordIdx[w.id] = w; });
+  }
+  return _srsWordIdx;
+}
+
+function getSrs() {
+  const raw = Store.get(SRS_KEY, {});
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const id in raw) {
+    const e = raw[id];
+    if (!e || typeof e !== 'object') continue;
+    if (typeof e.due !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(e.due)) continue;
+    out[id] = {
+      box: Math.min(SRS_MAX_BOX, Math.max(1, Math.round(Number(e.box)) || 1)),
+      due: e.due,
+      last: typeof e.last === 'string' ? e.last : null,
+      reps: Number(e.reps) || 0,
+      lapses: Number(e.lapses) || 0
+    };
+  }
+  return out;
+}
+function saveSrs(all) { Store.set(SRS_KEY, all); }
+
+/* Chấm 1 từ. Đúng: lên 1 hộp, due = hôm nay + khoảng cách hộp mới.
+   Sai: về hộp 1, due = ngày mai, lapses + 1.
+   Từ đã có trong SRS mà CHƯA đến hạn (ôn sớm) thì trả lời đúng không được lên hộp —
+   chỉ trả lời sai mới có tác dụng. Từ chưa có trong SRS thì được tạo mới. */
+function srsGrade(id, isCorrect) {
+  if (!id) return null;
+  const all = getSrs();
+  const today = todayStr();
+  let e = all[id];
+  if (!e) e = { box: 1, due: today, last: null, reps: 0, lapses: 0, _new: true };
+  if (isCorrect) {
+    if (!e._new && e.due > today) return e; // ôn sớm: không cộng hộp
+    const newBox = Math.min(SRS_MAX_BOX, e.box + 1);
+    all[id] = { box: newBox, due: addDaysStr(today, SRS_INTERVALS[newBox - 1]), last: today, reps: e.reps + 1, lapses: e.lapses };
+  } else {
+    all[id] = { box: 1, due: tomorrowStr(), last: today, reps: e.reps, lapses: e.lapses + 1 };
+  }
+  saveSrs(all);
+  return all[id];
+}
+/* Mỗi từ chỉ được chấm SRS tối đa 1 lần trong một phiên làm bài. */
+function srsGradeOnce(q, id, isCorrect) {
+  try {
+    if (!q) return;
+    if (!q._srsDone) q._srsDone = {};
+    if (q._srsDone[id]) return;
+    q._srsDone[id] = true;
+    srsGrade(id, isCorrect);
+  } catch (err) { console.error('SRS grade error:', err); }
+}
+/* Bấm "Đã nhớ" ở flashcard: coi như đúng lần đầu, vào hộp 2, đến hạn ngày mai. */
+function srsOnKnown(id) {
+  try {
+    const all = getSrs();
+    if (all[id]) return;
+    const today = todayStr();
+    all[id] = { box: 2, due: tomorrowStr(), last: today, reps: 1, lapses: 0 };
+    saveSrs(all);
+  } catch (err) { console.error('SRS known error:', err); }
+}
+
+function srsDueIds() {
+  const all = getSrs();
+  const idx = srsWordIndex();
+  const today = todayStr();
+  return Object.keys(all)
+    .filter(id => idx[id] && all[id].due <= today)
+    .sort((a, b) => {
+      if (all[a].due !== all[b].due) return all[a].due < all[b].due ? -1 : 1; // quá hạn lâu nhất trước
+      return all[a].box - all[b].box;
+    });
+}
+function srsNotDueIds() {
+  const all = getSrs();
+  const idx = srsWordIndex();
+  const today = todayStr();
+  return Object.keys(all)
+    .filter(id => idx[id] && all[id].due > today)
+    .sort((a, b) => (all[a].due < all[b].due ? -1 : all[a].due > all[b].due ? 1 : 0));
+}
+function srsCounts() {
+  const all = getSrs();
+  const idx = srsWordIndex();
+  const today = todayStr();
+  const tmr = tomorrowStr();
+  const c = { total: 0, due: 0, tomorrow: 0, notDue: 0, learning: 0, mastered: 0, boxes: [0, 0, 0, 0, 0] };
+  for (const id in all) {
+    if (!idx[id]) continue;
+    const e = all[id];
+    c.total++;
+    c.boxes[e.box - 1]++;
+    if (e.box >= SRS_MAX_BOX) c.mastered++; else c.learning++;
+    if (e.due <= today) c.due++;
+    else { c.notDue++; if (e.due === tmr) c.tomorrow++; }
+  }
+  return c;
+}
+
+/* Người dùng cũ: lần đầu mở bản có SRS thì đưa các từ đã "Đã nhớ" vào lịch,
+   rải đều trong 1..7 ngày tới để không dồn cả trăm từ vào một ngày. */
+function srsInit() {
+  const raw = Store.get(SRS_KEY, null);
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return;
+  const all = {};
+  try {
+    const idx = srsWordIndex();
+    const ids = shuffle(Array.from(getKnownSet()).filter(id => idx[id]));
+    const today = todayStr();
+    ids.forEach((id, i) => {
+      all[id] = { box: 2, due: addDaysStr(today, 1 + (i % SRS_MIGRATE_SPREAD_DAYS)), last: today, reps: 1, lapses: 0 };
+    });
+  } catch (err) { console.error('SRS migrate error:', err); }
+  saveSrs(all);
+}
+
+function isSrsOrigin() { return state.quizOrigin === 'srs' || state.quizOrigin === 'srs-early'; }
+
+function startSrsReview(early) {
+  const idx = srsWordIndex();
+  const ids = early ? srsNotDueIds() : srsDueIds();
+  if (ids.length === 0) { toast(early ? 'No words to review ahead yet' : 'No words to review today 🎉'); return; }
+  const words = shuffle(ids.slice(0, SRS_SESSION_MAX).map(id => idx[id]).filter(Boolean));
+  const levels = new Set(words.map(w => w.level));
+  let pool = [];
+  levels.forEach(lv => { pool = pool.concat(levelWords(lv)); });
+  closeSheet();
+  go('mcq', {
+    mode: 'mcq', level: null, bai: 'all', quizOrigin: early ? 'srs-early' : 'srs',
+    quiz: { words, idx: 0, correct: 0, wrong: [], answered: false, times: [], startTime: Date.now(), pool, srsMode: early ? 'early' : 'due' }
+  });
+}
+
+function openSrsEarlySheet() {
+  const n = srsNotDueIds().length;
+  const take = Math.min(n, SRS_SESSION_MAX);
+  showSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">⏩ Review ahead</div>
+    <p class="guide-intro">Review words that are not due yet. A correct answer keeps the word in its current box; a wrong answer sends it back to Box 1 to review tomorrow.</p>
+    <button class="nav-btn primary" id="srs-early-start" style="width:100%;" ${n === 0 ? 'disabled' : ''}>
+      ${n > 0 ? `Start early review (${take} word${take === 1 ? '' : 's'})` : 'No words in your schedule yet'}
+    </button>
+    <button class="sheet-link-btn" id="srs-early-cancel">Later</button>
+  `);
+  const st = document.getElementById('srs-early-start');
+  if (st && n > 0) st.onclick = () => startSrsReview(true);
+  document.getElementById('srs-early-cancel').onclick = closeSheet;
+}
+
+function srsHomeHtml() {
+  const c = srsCounts();
+  let sub;
+  if (c.due > 0) {
+    sub = `${c.due} word${c.due === 1 ? '' : 's'} to review` + (c.due > SRS_SESSION_MAX ? ` · ${SRS_SESSION_MAX} per session` : '');
+  } else if (c.total === 0) {
+    sub = 'Do a quiz or typing practice to add words';
+  } else {
+    sub = 'No words to review today 🎉' + (c.tomorrow > 0 ? ` · ${c.tomorrow} due tomorrow` : '');
+  }
+  let html = `
+    <button class="resume-cta srs-cta ${c.due > 0 ? '' : 'idle'}" id="srs-today-cta">
+      <span class="resume-cta-icon">🧠</span>
+      <span class="resume-cta-txt">
+        <b>Review today</b>
+        <span>${sub}</span>
+      </span>
+      <span class="resume-cta-arrow">›</span>
+    </button>`;
+  if (c.total > 0) {
+    const max = Math.max(1, ...c.boxes);
+    const rows = c.boxes.map((n, i) => `
+      <div class="srs-row ${i === SRS_MAX_BOX - 1 ? 'mastered' : ''}">
+        <span class="srs-lbl">${i === SRS_MAX_BOX - 1 ? 'Box 5 · mastered' : `Box ${i + 1} · ${SRS_INTERVALS[i]}d`}</span>
+        <span class="srs-track"><i style="width:${Math.round((n / max) * 100)}%"></i></span>
+        <span class="srs-num">${n}</span>
+      </div>`).join('');
+    html += `
+    <div class="srs-card">
+      <div class="srs-card-head">
+        <b>Your review schedule</b>
+        <span>${c.total} words · learning ${c.learning} · mastered ${c.mastered}</span>
+      </div>
+      ${rows}
+      ${c.notDue > 0 ? `<div class="srs-actions"><button class="sheet-link-btn" id="srs-early-open">⏩ Review ahead (${c.notDue} not due yet)</button></div>` : ''}
+    </div>`;
+  }
+  return html;
+}
+function bindSrsHome() {
+  const cta = document.getElementById('srs-today-cta');
+  if (cta) cta.onclick = () => {
+    const c = srsCounts();
+    if (c.due > 0) startSrsReview(false);
+    else if (c.notDue > 0) openSrsEarlySheet();
+    else toast('No words in your schedule yet. Do a quiz or typing practice to add some');
+  };
+  const early = document.getElementById('srs-early-open');
+  if (early) early.onclick = openSrsEarlySheet;
+  const bk = document.getElementById('backup-open-btn');
+  if (bk) bk.onclick = openBackupSheet;
+}
+
+/* Ghi chú + nút ôn tiếp ở màn hình kết quả của phiên SRS */
+function srsResultNote(q) {
+  if (!q || !q.srsMode) return '';
+  if (q.srsMode === 'early') {
+    return `<div class="srs-note">Early review: correct answers do not change boxes. Wrong words go back to Box 1 for tomorrow.</div>`;
+  }
+  const remaining = srsDueIds().length;
+  if (remaining > 0) {
+    return `<div class="srs-note">${remaining} more to go, keep reviewing 💪</div>
+      <button class="nav-btn primary" id="srs-continue-btn" style="width:100%;margin-bottom:12px;">Review ${Math.min(remaining, SRS_SESSION_MAX)} more</button>`;
+  }
+  return `<div class="srs-note">All done reviewing for today 🎉</div>`;
+}
+
+/* ===================== SAO LƯU / KHÔI PHỤC ===================== */
+const BACKUP_VERSION = 1;
+function backupSpec() {
+  const isArr = v => Array.isArray(v);
+  const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  const spec = {};
+  spec[STARS_KEY] = isArr; spec[PROGRESS_KEY] = isObj; spec[SEEN_KEY] = isArr; spec[KNOWN_KEY] = isArr;
+  spec[WRONG_KEY] = isObj; spec[NAME_KEY] = v => typeof v === 'string';
+  spec[GOAL_KEY] = v => typeof v === 'number'; spec[DAILY_KEY] = isObj; spec[STREAK_KEY] = isObj;
+  spec[DARK_MODE_KEY] = v => typeof v === 'boolean'; spec[HISTORY_KEY] = isArr;
+  spec[SRS_KEY] = isObj; spec[SHUFFLE_KEY] = isObj;
+  return spec;
+}
+function buildBackup() {
+  const spec = backupSpec();
+  const data = {};
+  Object.keys(spec).forEach(key => {
+    const v = Store.get(key, undefined);
+    if (v !== undefined && v !== null) data[key] = v;
+  });
+  return { app: 'hsk-rush', version: BACKUP_VERSION, exportedAt: nowAdjusted().toISOString(), exportedDate: todayStr(), data };
+}
+function validateBackup(obj) {
+  if (!obj || typeof obj !== 'object' || obj.app !== 'hsk-rush') return { ok: false, msg: 'This is not an HSK Rush backup file' };
+  if (typeof obj.version !== 'number' || obj.version > BACKUP_VERSION) return { ok: false, msg: 'This backup is from a newer version and cannot be read' };
+  if (!obj.data || typeof obj.data !== 'object' || Array.isArray(obj.data)) return { ok: false, msg: 'The backup file is missing data' };
+  const spec = backupSpec();
+  const clean = {};
+  for (const key in obj.data) {
+    if (!(key in spec)) continue; // bỏ qua key lạ
+    if (!spec[key](obj.data[key])) return { ok: false, msg: 'The backup file is corrupted at ' + key };
+    clean[key] = obj.data[key];
+  }
+  if (Object.keys(clean).length === 0) return { ok: false, msg: 'The backup file has no usable data' };
+  return { ok: true, data: clean };
+}
+function reopenOnboardingIfNeeded() {
+  if (!getName() || !getGoal()) showGoalNameSheet(true);
+}
+function closeBackupSheet() { closeSheet(); reopenOnboardingIfNeeded(); }
+
+function openBackupSheet() {
+  const persistent = Store.isPersistent();
+  showSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">💾 Backup / Restore</div>
+    <p class="guide-intro">Your progress is stored only in this browser. Download a backup file to keep a safe copy or move to another phone.</p>
+    ${persistent ? '' : `<div class="bk-warn">⚠️ Your browser is blocking storage, so data is temporary and will be lost when you close the tab. Download a backup file before leaving.</div>`}
+    <button class="nav-btn primary bk-btn" id="bk-export">⬇️ Download backup file</button>
+    <button class="nav-btn bk-btn" id="bk-copy">📋 Copy backup data</button>
+    <button class="nav-btn bk-btn" id="bk-import">📂 Restore from file</button>
+    <input type="file" id="bk-file" accept=".json,application/json" style="display:none;" />
+    <button class="sheet-link-btn" id="bk-close">Close</button>
+  `, false);
+  document.getElementById('bk-close').onclick = closeBackupSheet;
+  document.getElementById('bk-export').onclick = exportBackup;
+  document.getElementById('bk-copy').onclick = copyBackup;
+  const fileInput = document.getElementById('bk-file');
+  document.getElementById('bk-import').onclick = () => fileInput.click();
+  fileInput.onchange = () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (f) readBackupFile(f);
+  };
+}
+function exportBackup() {
+  try {
+    const json = JSON.stringify(buildBackup());
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hsk-rush-backup-${todayStr()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 1500);
+    toast('Backup file created 👍');
+  } catch (err) {
+    console.error(err);
+    toast('Could not download the file, try "Copy backup data"');
+  }
+}
+function copyBackup() {
+  const json = JSON.stringify(buildBackup());
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = json; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    ta.remove();
+    toast(ok ? 'Copied. Paste it into a note to keep it safe' : 'Could not copy, use the download button instead');
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(json).then(() => toast('Copied. Paste it into a note to keep it safe'), fallback);
+  } else fallback();
+}
+function readBackupFile(file) {
+  const reader = new FileReader();
+  reader.onerror = () => toast('Could not read this file');
+  reader.onload = () => {
+    let obj;
+    try { obj = JSON.parse(String(reader.result)); } catch (e) { toast('This file is not valid JSON'); return; }
+    const res = validateBackup(obj);
+    if (!res.ok) { toast(res.msg); return; }
+    openRestoreConfirmSheet(obj, res.data);
+  };
+  reader.readAsText(file);
+}
+function openRestoreConfirmSheet(obj, data) {
+  const nm = typeof data[NAME_KEY] === 'string' ? data[NAME_KEY] : '';
+  const seenN = Array.isArray(data[SEEN_KEY]) ? data[SEEN_KEY].length : 0;
+  const srsN = data[SRS_KEY] ? Object.keys(data[SRS_KEY]).length : 0;
+  const dateTxt = obj.exportedDate || (obj.exportedAt ? String(obj.exportedAt).slice(0, 10) : 'unknown date');
+  showSheet(`
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">Restore your data?</div>
+    <p class="guide-intro">Backup from <b>${escapeHtml(dateTxt)}</b>${nm ? ` for <b>${escapeHtml(nm)}</b>` : ''}: ${seenN} words learned, ${srsN} in the review schedule.<br/>The data currently on this device will be <b>overwritten</b>.</p>
+    <div class="resume-actions" style="display:flex;gap:10px;">
+      <button class="nav-btn" id="rs-cancel" style="flex:1;">Cancel</button>
+      <button class="nav-btn primary" id="rs-ok" style="flex:1;">Overwrite</button>
+    </div>
+  `, false);
+  document.getElementById('rs-cancel').onclick = openBackupSheet;
+  document.getElementById('rs-ok').onclick = () => {
+    Object.keys(data).forEach(key => Store.set(key, data[key]));
+    srsInit();
+    applyDarkMode();
+    closeSheet();
+    go('home');
+    toast('Data restored 🎉');
+    reopenOnboardingIfNeeded();
+  };
 }
 
 /* ===================== TTS ===================== */
@@ -1331,10 +1740,13 @@ function showGoalNameSheet(forced) {
       <span>Website User Guide</span>
     </a>` : ''}
     ${!forced ? `<button class="sheet-link-btn" id="onboard-install-guide">📲 Guide: Add to Home Screen</button>` : ''}
+    ${forced ? `<button class="sheet-link-btn" id="onboard-restore">💾 Have a backup file? Restore</button>` : ''}
   `, !forced);
 
   const guideBtn = document.getElementById('onboard-install-guide');
   if (guideBtn) guideBtn.onclick = () => { closeSheet(); showInstallGuideSheet(); };
+  const restoreBtn = document.getElementById('onboard-restore');
+  if (restoreBtn) restoreBtn.onclick = openBackupSheet;
 
   let selectedGoal = currentGoal;
   document.querySelectorAll('#onboard-goal-chips .chip').forEach(chip => {
@@ -1595,6 +2007,7 @@ function titleFor() {
   if (state.screen === 'history') return 'Review history';
   if (state.level) return `HSK ${state.level}`;
   if (['study', 'mcq', 'type', 'result'].includes(state.screen)) {
+    if (isSrsOrigin()) return state.quizOrigin === 'srs-early' ? '🧠 Review ahead' : '🧠 Review today';
     return state.quizOrigin === 'random' ? '🎲 Random review' : 'Difficult words';
   }
   return 'HSK Rush';
@@ -1612,7 +2025,7 @@ function subtitleFor() {
 
 function backTargetScreen() {
   if (state.level) return 'level';
-  if (state.quizOrigin === 'random') return 'home';
+  if (state.quizOrigin === 'random' || isSrsOrigin()) return 'home';
   return 'starred';
 }
 
@@ -1620,7 +2033,7 @@ function onBack() {
   if (state.screen === 'level') return go('home');
   if (['study', 'mcq', 'type', 'result'].includes(state.screen)) {
     if (state.level) return go('level', { level: state.level });
-    if (state.quizOrigin === 'random') return go('home');
+    if (state.quizOrigin === 'random' || isSrsOrigin()) return go('home');
     return go('starred');
   }
   if (state.screen === 'starred') return go('home');
@@ -1661,6 +2074,7 @@ function renderHome() {
         <p>Learn vocabulary lesson by lesson, listen to pronunciation, and test yourself with multiple choice or character typing — right on your phone.</p>
       `}
     </div>
+    ${srsHomeHtml()}
     <button class="resume-cta" id="random-review-cta">
       <span class="resume-cta-icon">🎲</span>
       <span class="resume-cta-txt">
@@ -1689,12 +2103,14 @@ function renderHome() {
   }
   html += `</div>`;
   html += `
+    <button class="sheet-link-btn" id="backup-open-btn">💾 Backup / Restore</button>
     <a class="brand-footer" href="https://www.facebook.com/revenge.third" target="_blank" rel="noopener">
       <img src="data:image/png;base64,${window.HSK_LOGO_72}" alt="Thiên Bình" />
       <span>Thiên Bình · Chinese Teaching</span>
     </a>
   `;
   mainEl.innerHTML = html;
+  bindSrsHome();
   mainEl.querySelectorAll('.level-card').forEach(card => {
     card.onclick = () => {
       const lv = Number(card.dataset.lv);
@@ -2054,6 +2470,7 @@ function answerMCQ(btn, w, q) {
   const chosenId = btn.dataset.id;
   const isCorrect = chosenId === w.id;
   q.lastCorrect = isCorrect;
+  srsGradeOnce(q, w.id, isCorrect);
   mainEl.querySelectorAll('.mcq-opt').forEach(b => {
     b.disabled = true;
     if (b.dataset.id === w.id) b.classList.add('correct');
@@ -2182,6 +2599,7 @@ function renderType() {
       q.answered = true;
       q.lastCorrect = correct;
       q.lastInput = val;
+      srsGradeOnce(q, w.id, correct);
       const elapsed = Date.now() - (q._qStart || Date.now());
       (q.times = q.times || []).push(elapsed);
       if (correct) { q.correct++; removeFromDifficultBook(w.id); } else { q.wrong.push(w); incrementWrong(w.id); }
@@ -2250,6 +2668,7 @@ function renderResult() {
       <div class="big-num">${pct}%</div>
       <p>${q.correct} / ${total} correct</p>
     </div>
+    ${srsResultNote(q)}
     ${timeArr.length ? `
     <div class="section-label">⏱ Answer speed</div>
     <div class="speed-card">
@@ -2284,6 +2703,8 @@ function renderResult() {
   document.getElementById('back-lv').onclick = () => go(backTargetScreen(), { level: state.level });
   const historyBtn = document.getElementById('goto-history-btn');
   if (historyBtn) historyBtn.onclick = () => go('history');
+  const srsContBtn = document.getElementById('srs-continue-btn');
+  if (srsContBtn) srsContBtn.onclick = () => startSrsReview(false);
   document.getElementById('retry-btn').onclick = () => {
     if (state.level) clearProgress(progressKey(state.level, state.bai, state.mode));
     const words = q.wrong.length ? shuffle(q.wrong) : q.words;
@@ -2306,7 +2727,7 @@ function renderHistory() {
     return;
   }
   const modeLabel = { mcq: 'Multiple choice', type: 'Typing', study: 'Study vocabulary' };
-  const originLabel = { random: '🎲 Random Review', starred: 'Difficult words' };
+  const originLabel = { random: '🎲 Random Review', starred: 'Difficult words', srs: '🧠 Review today', 'srs-early': '🧠 Review ahead' };
 
   mainEl.innerHTML = `
     <div class="section-label">${history.length} recent rounds</div>
@@ -2533,6 +2954,7 @@ document.addEventListener('keydown', (e) => {
     if (btn) btn.click();
   }
 });
+srsInit();
 applyDarkMode();
 render();
 if (!getName() || !getGoal()) {
